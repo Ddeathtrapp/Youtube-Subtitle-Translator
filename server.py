@@ -44,7 +44,14 @@ THREADS = int(os.environ.get("NLLB_THREADS", os.cpu_count() or 2))
 STT_MODEL = os.environ.get("STT_MODEL", "RsGoksel/RsGoksel_ITU_Mainframe-ct2")
 STT_COMPUTE = os.environ.get("STT_COMPUTE", "int8")
 STT_BEAM = int(os.environ.get("STT_BEAM", "1"))
-ACTIVE = ("queued", "downloading", "transcribing", "translating", "muxing")
+# Caption-gap scan (measure only, no transcribing): finds stretches with no caption, checks them for speech
+# with a voice detector, and logs the totals so we can see how much speech the captions miss.
+GAP_SCAN = os.environ.get("GAP_SCAN", "1") == "1"            # GAP_SCAN=0 turns the scan off
+GAP_MIN = float(os.environ.get("GAP_MIN", "4"))              # a caption-free stretch must be this long (s) to be checked
+GAP_PAD = float(os.environ.get("GAP_PAD", "0.5"))            # a caption counts as covering this much time on each side
+GAP_SCAN_MAX = float(os.environ.get("GAP_SCAN_MAX", "600"))  # stop scanning after this many seconds
+STT_RTF = float(os.environ.get("STT_RTF", "0.36"))           # measured: audio seconds transcribed per second of work
+ACTIVE = ("queued", "downloading", "scanning", "transcribing", "translating", "muxing")
 
 app = FastAPI()
 jobs, meta, q, procs, cancels = {}, {}, queue.Queue(), {}, set()
@@ -371,6 +378,62 @@ def stt_transcribe(path, j, pct0, pct1):  # speech-to-text on the video's own au
     finally:
         del model; gc.collect()
 
+def cue_span(tr):  # "00:01:02,500 --> 00:01:04,000" -> (62.5, 64.0)
+    def sec(x):
+        h, m, s = x.strip().split()[0].replace(",", ".").split(":")
+        return int(h) * 3600 + int(m) * 60 + float(s)
+    a, b = tr.split("-->")
+    return sec(a), sec(b)
+
+def find_gaps(cues, dur):  # stretches (start, end) with no caption, at least GAP_MIN long
+    merged = []
+    for s, e in sorted(cue_span(c[0]) for c in cues):
+        s, e = s - GAP_PAD, e + GAP_PAD
+        if merged and s <= merged[-1][1]: merged[-1][1] = max(merged[-1][1], e)
+        else: merged.append([s, e])
+    gaps, prev = [], 0.0
+    for s, e in merged:
+        if s - prev >= GAP_MIN: gaps.append((prev, s))
+        prev = max(prev, e)
+    if dur and dur - prev >= GAP_MIN: gaps.append((prev, float(dur)))
+    return gaps
+
+def decode_range(path, start, length):  # 16 kHz mono float32 of one slice of audio, via our own ffmpeg (no PyAV)
+    import numpy as np
+    out = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{start:.2f}", "-t", f"{length:.2f}", "-i", str(path),
+                          "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"], capture_output=True, timeout=300).stdout
+    return np.frombuffer(out, dtype=np.float32)
+
+def vad_speech(audio):  # speech spans (start_s, end_s) inside a clip, from faster-whisper's bundled Silero voice detector
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    ts = get_speech_timestamps(audio, VadOptions(threshold=0.5, min_speech_duration_ms=400, min_silence_duration_ms=500, speech_pad_ms=100))
+    return [(t["start"] / 16000, t["end"] / 16000) for t in ts]
+
+def scan_gaps(path, cues, j):  # returns a short note for the job card; details go to logs/gaps.jsonl
+    gaps = find_gaps(cues, jobs[j]["dur"])
+    upd(j, status="scanning", stage="Scanning caption gaps", detail=f"0/{len(gaps)} gaps", ind=True)
+    mk(j, "gap_scan_start")
+    t0, rows, capped = time.time(), [], False
+    for k, (gs, ge) in enumerate(gaps):
+        chk(j)
+        sp, a = 0.0, gs
+        while a < ge and not capped:  # long gaps are read in 2-minute slices to keep RAM small
+            if time.time() - t0 > GAP_SCAN_MAX: capped = True; break
+            n = min(120.0, ge - a)
+            sp += sum(y - x for x, y in vad_speech(decode_range(path, a, n)))
+            a += n
+        if capped: break
+        rows.append([round(gs, 1), round(ge, 1), round(sp, 1)])
+        upd(j, detail=f"{k + 1}/{len(gaps)} gaps")
+    mk(j, "gap_scan_done")
+    speech = sum(r[2] for r in rows); withsp = sum(1 for r in rows if r[2] >= 1.0)
+    kv(j, gaps_found=len(gaps), gap_total_s=round(sum(e - s for s, e in gaps)), gaps_scanned=len(rows), gap_speech_s=round(speech, 1),
+       gaps_with_speech=withsp, gap_scan_s=round(time.time() - t0, 1), gap_scan_capped=capped, est_packed_stt_min=round(speech / STT_RTF / 60, 1))
+    jl("gaps.jsonl", {"id": j, "title": jobs[j]["name"], "dur": jobs[j]["dur"], "cues": len(cues), "gap_min": GAP_MIN, "gap_pad": GAP_PAD,
+                      "capped": capped, "gaps": rows})  # each gap: [start_s, end_s, speech_s]
+    if not gaps: return "No caption gaps found"
+    return f"Missed speech: {speech / 60:.1f} min in {withsp} gaps" + (" (scan stopped early)" if capped else "")
+
 def has_text(s): return any(c.isalpha() for c in s)  # skips music notes, sound symbols, blanks
 
 def suspicious(s, o):  # empty, left untranslated, or stuck in a repeat loop
@@ -471,6 +534,12 @@ def run(j):
             cues = parse_srt(subs[0])
         kv(j, video_bytes=v.stat().st_size, cues=len(cues), chars=sum(len(c[1]) for c in cues)); mk(j, "captions_parsed")
         chk(j)
+        gapn = ""
+        if GAP_SCAN and not J["stt"]:  # measure-only for now; a scan failure never fails the job
+            try: gapn = scan_gaps(v, cues, j)
+            except Exception as e:
+                if j in cancels: raise
+                kv(j, gap_scan_error=repr(e)[:120])
         upd(j, status="translating", stage="Loading translation model", pct=BP["nload"], detail="", ind=True)
         tr, bad = translate([c[1] for c in cues], j, J["src"], J["tgt"], pct0=BP["nload"])
         srt = d / "tr.srt"
@@ -506,7 +575,7 @@ def run(j):
         kv(j, final_bytes=out.stat().st_size)
         log.unlink(missing_ok=True)
         v.unlink()
-        upd(j, status="done", pct=100, stage="", detail="", ind=False, file=out.name, note=f"({bad} lines may be inaccurate)" if bad else "")
+        upd(j, status="done", pct=100, stage="", detail="", ind=False, file=out.name, note=" ".join(x for x in (f"({bad} lines may be inaccurate)" if bad else "", gapn) if x))
     except Exception as e:
         procs.pop(j, None); shutil.rmtree(d, ignore_errors=True)
         full = (isinstance(e, OSError) and e.errno == errno.ENOSPC) or "No space left" in str(e)
@@ -741,7 +810,7 @@ button{font-weight:600;cursor:pointer}
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const ACT=["queued","downloading","transcribing","translating","muxing"];
+const ACT=["queued","downloading","scanning","transcribing","translating","muxing"];
 let M=null,busy=false,tt,st,sa,SR=[];
 function toast(t){const e=$("toast");e.textContent=t;e.classList.add("on");clearTimeout(tt);tt=setTimeout(()=>e.classList.remove("on"),3200)}
 function reset(){M=null;$("info").classList.remove("on");$("cfg").classList.remove("on");$("sum").textContent=""}
