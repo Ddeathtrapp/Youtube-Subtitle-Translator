@@ -7,6 +7,15 @@ python3 -m venv venv
 
 ./venv/bin/python -c "import huggingface_hub as h, transformers as t; h.snapshot_download('JustFrederik/nllb-200-distilled-600M-ct2-int8'); t.AutoTokenizer.from_pretrained('facebook/nllb-200-distilled-600M')"
 
+# Optional Turkish speech-to-text model (only used when the page's STT toggle is on). Pre-downloaded here so the
+# first STT job doesn't stall; skip with STT=0 if you don't want the ~800 MB download yet - it will fetch lazily
+# on first use instead. This default model is a small community fine-tune (see the chat for license/quality notes);
+# swap it any time by setting STT_MODEL as a systemd Environment= line and rerunning this block.
+if [ "${STT:-1}" = 1 ]; then
+  ./venv/bin/python -c "import huggingface_hub as h; h.snapshot_download('RsGoksel/RsGoksel_ITU_Mainframe-ct2')" \
+    || echo "STT model download failed - it will download on first use instead"
+fi
+
 # --- local HTTPS: own certificate authority + a server certificate for this laptop (safe to rerun) ---
 # Install certs/ca.crt once on the iPhone (open http://<laptop-ip>:8000/ca.crt), then use https://<hostname>.local:8443
 mkdir -p certs
