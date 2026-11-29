@@ -38,7 +38,13 @@ NLLB = {"600M": ("JustFrederik/nllb-200-distilled-600M-ct2-int8", "facebook/nllb
 SIZE = os.environ.get("NLLB_MODEL", "600M")                 # "1.3B" = better but ~2x slower, ~2.1 GB RAM
 BEAM = int(os.environ.get("NLLB_BEAM", "4"))                # 2 = faster, slightly less accurate
 THREADS = int(os.environ.get("NLLB_THREADS", os.cpu_count() or 2))
-ACTIVE = ("queued", "downloading", "translating", "muxing")
+# Turkish speech-to-text (optional, toggled per job): a whisper-large-v3-turbo Turkish fine-tune, already
+# in ctranslate2 format so no local conversion is needed. Swap via STT_MODEL for any other ctranslate2/
+# faster-whisper repo. int8 + beam=1 (greedy) are the fastest options on a weak CPU.
+STT_MODEL = os.environ.get("STT_MODEL", "RsGoksel/RsGoksel_ITU_Mainframe-ct2")
+STT_COMPUTE = os.environ.get("STT_COMPUTE", "int8")
+STT_BEAM = int(os.environ.get("STT_BEAM", "1"))
+ACTIVE = ("queued", "downloading", "transcribing", "translating", "muxing")
 
 app = FastAPI()
 jobs, meta, q, procs, cancels = {}, {}, queue.Queue(), {}, set()
@@ -276,7 +282,8 @@ def perf_log(j):  # one line per job, written when it ends (done, error or stopp
     jl("jobs.jsonl", {
         "id": j, "start": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(p["t0"])), "wall_s": round(now - p["t0"], 1),
         "status": J["status"], "msg": J["msg"], "url": J["url"], "title": J["name"], "src": J["src"], "tgt": J["tgt"],
-        "height": J["height"], "duration_s": J["dur"], "est_bytes": J.get("est"), "speedtest_bps_at_start": J.get("spd"),
+        "height": J["height"], "stt": J.get("stt", False), "duration_s": J["dur"], "est_bytes": J.get("est"),
+        "speedtest_bps_at_start": J.get("spd"),
         "stages_s": {x[0]: round(y[1] - x[1], 1) for x, y in zip(tl, tl[1:])}, "timeline": tl,
         "download_MBps": per((k.get("video_bytes") or 0) / 1e6, sp("video_start", "ytdlp_done")),
         "translate_lines_per_s": per(k.get("cues"), sp("model_load_done", "translate_done")),
@@ -331,6 +338,39 @@ def nllb_run(tr, tok, lines, src, tgt):
                              max_batch_size=16, max_decoding_length=256)
     return [tok.decode(tok.convert_tokens_to_ids(r.hypotheses[0][1:]), skip_special_tokens=True) for r in res]
 
+def load_stt():  # loaded per job and freed afterwards, same pattern as load_nllb()
+    from faster_whisper import WhisperModel
+    return WhisperModel(STT_MODEL, device="cpu", compute_type=STT_COMPUTE, cpu_threads=THREADS)
+
+def srt_ts(sec):
+    sec = max(sec, 0); h, r = divmod(int(sec), 3600); m, s = divmod(r, 60)
+    return f"{h:02d}:{m:02d}:{s:02d},{int(round((sec - int(sec)) * 1000)):03d}"
+
+def stt_transcribe(path, j, pct0, pct1):  # speech-to-text on the video's own audio track; returns parse_srt()-shaped cues
+    mk(j, "stt_load_start")
+    model = load_stt()
+    mk(j, "stt_load_done")
+    try:
+        upd(j, stage="Transcribing audio", detail="", pct=pct0, ind=False)
+        segments, info = model.transcribe(str(path), language="tr", beam_size=STT_BEAM,
+                                          vad_filter=True, condition_on_previous_text=False)
+        dur = info.duration or 1
+        cues, t0 = [], time.time()
+        for seg in segments:
+            chk(j)
+            txt = seg.text.strip()
+            if txt: cues.append((f"{srt_ts(seg.start)} --> {srt_ts(seg.end)}", txt))
+            f = min(1.0, seg.end / dur)
+            eta = int((time.time() - t0) * (1 - f) / f) if f > 0.01 else None
+            upd(j, pct=pct0 + int((pct1 - pct0) * f),
+                detail=f"{int(f * 100)}%" + (f" \u2022 ~{eta // 60}m left" if eta and eta > 60 else ""))
+        mk(j, "stt_done")
+        kv(j, stt_seconds=round(time.time() - t0, 1), stt_audio_s=round(dur, 1), stt_model=STT_MODEL,
+           stt_realtime_factor=per(dur, time.time() - t0))
+        return cues
+    finally:
+        del model; gc.collect()
+
 def has_text(s): return any(c.isalpha() for c in s)  # skips music notes, sound symbols, blanks
 
 def suspicious(s, o):  # empty, left untranslated, or stuck in a repeat loop
@@ -338,15 +378,16 @@ def suspicious(s, o):  # empty, left untranslated, or stuck in a repeat loop
     return (not o.strip() and bool(s.strip())) or (o.strip() == s.strip() and sum(c.isalpha() for c in s) > 6) or \
         any(w[i] == w[i + 1] == w[i + 2] == w[i + 3] for i in range(len(w) - 3))
 
-def translate(lines, j, src, tgt):
+def translate(lines, j, src, tgt, pct0=44):
     if not lines: raise RuntimeError("Caption file had no text")
     s, t = nllb_code(src), nllb_code(tgt)
-    upd(j, stage="Loading translation model", detail="", pct=44, ind=True)
+    upd(j, stage="Loading translation model", detail="", pct=pct0, ind=True)
     mk(j, "model_load_start")
     tr, tok = load_nllb()
     mk(j, "model_load_done")
     try:
-        upd(j, stage="Translating", pct=48, ind=False)
+        tr_start, span = pct0 + 4, 90 - (pct0 + 4)  # translating runs from tr_start to 90, whatever pct0 is
+        upd(j, stage="Translating", pct=tr_start, ind=False)
         txt = [l.replace("\n", " ").strip() for l in lines]
         order = sorted(range(len(txt)), key=lambda i: -len(txt[i]))  # similar lengths batch faster; longest first so the ETA is not too optimistic
         out, t0 = [""] * len(txt), time.time()
@@ -358,7 +399,7 @@ def translate(lines, j, src, tgt):
                 for i, o in zip(idx, nllb_run(tr, tok, [txt[i] for i in idx], s, t)): out[i] = o
             done = min(k + STEP, len(order)); bs.append(round(time.time() - tb, 1))
             eta = int((time.time() - t0) * (len(order) - done) / done)
-            upd(j, pct=48 + done * 42 // len(order),
+            upd(j, pct=tr_start + done * span // len(order),
                 detail=f"{done}/{len(order)} lines" + (f" \u2022 ~{eta // 60}m left" if eta > 60 else ""))
         mk(j, "translate_done")
         bad = [i for i in range(len(txt)) if has_text(txt[i]) and suspicious(txt[i], out[i])]
@@ -380,11 +421,17 @@ def run(j):
         chk(j)
         J = jobs[j]
         kv(j, queue_wait_s=round(time.time() - J["t"], 1))
+        # Progress-bar breakpoints: with STT, the download gives up some of its budget to the
+        # transcribe step (0-38 dl | 38-60 stt | 60-64 load NLLB | 64-90 translate); without
+        # STT it's the original split (0-44 dl | 44-48 load NLLB | 48-90 translate).
+        BP = dict(dl=38, re0=41, re1=60, nload=64) if J["stt"] else dict(dl=44, re0=44, re1=44, nload=44)
         upd(j, status="downloading", stage="Starting download", pct=0, detail="", ind=True)
         fmt = f"bv*[vcodec^=avc1][height<={J['height']}]+ba[ext=m4a]/b[ext=mp4][height<={J['height']}]"
         cmd = ["yt-dlp", "--no-playlist", "--newline", "--restrict-filenames", "--js-runtimes", "node",
-               "-f", fmt, "--merge-output-format", "mp4", "--write-subs", "--write-auto-subs", "--sub-langs", J["src"],
-               "--convert-subs", "srt", "-o", str(d / "%(title).80B.%(ext)s"), "--", J["url"]]
+               "-f", fmt, "--merge-output-format", "mp4"]
+        if not J["stt"]:  # STT reads the video's own audio, so no caption track needs downloading
+            cmd += ["--write-subs", "--write-auto-subs", "--sub-langs", J["src"], "--convert-subs", "srt"]
+        cmd += ["-o", str(d / "%(title).80B.%(ext)s"), "--", J["url"]]
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         procs[j] = p
         kind, nospace, spd = "", False, []
@@ -397,29 +444,35 @@ def run(j):
                 if kind: upd(j, stage=f"Downloading {kind}", ind=False); mk(j, kind + "_start")
                 continue
             if line.startswith("[Merger]"):
-                upd(j, stage="Finishing download", detail="merging video and audio", pct=44, ind=True); mk(j, "ytdlp_merge")
+                upd(j, stage="Finishing download", detail="merging video and audio", pct=BP["dl"], ind=True); mk(j, "ytdlp_merge")
                 continue
             m = re.match(r"\[download\]\s+(\d+(?:\.\d+)?)%", line)
             if m and kind:
                 f, vf = float(m.group(1)) / 100, J["vf"]
                 sp = re.search(r"at\s+(\S+)\s+ETA\s+(\S+)", line)
                 if sp and "Unknown" not in sp.group(0) and bps(sp.group(1)) > 0: spd.append(bps(sp.group(1)))
-                upd(j, pct=int(44 * (vf * f if kind == "video" else vf + (1 - vf) * f)),
+                upd(j, pct=int(BP["dl"] * (vf * f if kind == "video" else vf + (1 - vf) * f)),
                     detail=f"{f * 100:.0f}%" + (f" \u2022 {sp.group(1)} \u2022 ETA {sp.group(2)}" if sp and "Unknown" not in sp.group(0) else ""))
         rc = p.wait(); procs.pop(j, None); mk(j, "ytdlp_done"); chk(j)
         if spd: kv(j, ytdlp_speed={"avg_MBps": round(sum(spd) / len(spd) / 1e6, 2), "max_MBps": round(max(spd) / 1e6, 2), "min_MBps": round(min(spd) / 1e6, 2), "n": len(spd)})
         if nospace: raise RuntimeError("Disk full during download")
         if rc: raise RuntimeError("Download failed (try updating yt-dlp)")
-        vids, subs = list(d.glob("*.mp4")), list(d.glob("*.srt"))
+        vids = list(d.glob("*.mp4"))
         if not vids: raise RuntimeError("No video produced")
-        if not subs: raise RuntimeError("Caption download failed")
         v = vids[0]
         upd(j, name=v.stem)
-        cues = parse_srt(subs[0])
+        if J["stt"]:
+            upd(j, status="transcribing", stage="Loading speech-to-text model", pct=BP["dl"], detail="", ind=True)
+            cues = stt_transcribe(v, j, BP["re0"], BP["re1"])
+            if not cues: raise RuntimeError("Speech-to-text found no speech in the audio")
+        else:
+            subs = list(d.glob("*.srt"))
+            if not subs: raise RuntimeError("Caption download failed")
+            cues = parse_srt(subs[0])
         kv(j, video_bytes=v.stat().st_size, cues=len(cues), chars=sum(len(c[1]) for c in cues)); mk(j, "captions_parsed")
         chk(j)
-        upd(j, status="translating", stage="Loading translation model", pct=44, detail="", ind=True)
-        tr, bad = translate([c[1] for c in cues], j, J["src"], J["tgt"])
+        upd(j, status="translating", stage="Loading translation model", pct=BP["nload"], detail="", ind=True)
+        tr, bad = translate([c[1] for c in cues], j, J["src"], J["tgt"], pct0=BP["nload"])
         srt = d / "tr.srt"
         srt.write_text("\n".join(f"{i}\n{c[0]}\n{t}\n" for i, (c, t) in enumerate(zip(cues, tr), 1)), "utf-8")
         chk(j)
@@ -503,6 +556,7 @@ class Start(BaseModel):
     src: str
     tgt: str
     height: int
+    stt: bool = False  # Turkish speech-to-text instead of YouTube captions
 
 @app.post("/api/fetch")
 def fetch(r: Fetch):
@@ -572,7 +626,8 @@ def search(q: str = ""):
 def add(r: Start):
     m = meta.get(r.mid)
     if not m: raise HTTPException(400, "Video info expired - press Submit again")
-    if r.src not in m["subs"] or r.height not in m["heights"] or r.tgt not in [t[0] for t in TARGETS] or nllb_code(r.src) == nllb_code(r.tgt):
+    src = "tr" if r.stt else r.src  # STT always transcribes Turkish, regardless of what caption language was picked
+    if (not r.stt and src not in m["subs"]) or r.height not in m["heights"] or r.tgt not in [t[0] for t in TARGETS] or nllb_code(src) == nllb_code(r.tgt):
         raise HTTPException(400, "Invalid selection")
     if busy(): raise HTTPException(409, "A job is already running")
     need = need_for(m, r.height)
@@ -580,7 +635,7 @@ def add(r: Start):
     sz = m["sizes"].get(r.height) or 0
     vf = min(.99, max(.5, 1 - m["asz"] / sz)) if sz and m["asz"] else .95  # video's share of the download, for the bar
     j = uuid.uuid4().hex[:8]
-    jobs[j] = dict(id=j, mid=r.mid, url=m["url"], src=r.src, tgt=r.tgt, height=r.height, name="", status="queued",
+    jobs[j] = dict(id=j, mid=r.mid, url=m["url"], src=src, tgt=r.tgt, height=r.height, stt=r.stt, name="", status="queued",
                    pct=0, stage="", ind=False, detail="", msg="", file="", note="", dur=m["dur"], vf=vf, est=sz, spd=speed["bps"], t=time.time())
     q.put(j)
     return {"id": j}
@@ -654,6 +709,15 @@ button{font-weight:600;cursor:pointer}
 .storrow{display:flex;justify-content:space-between;font-size:13px;opacity:.85;margin-top:2px}
 .fill.warn{background:#d97706}
 .fill.crit{background:#dc2626}
+.sttrow{display:flex;align-items:center;gap:10px;font-size:14px;margin:10px 0}
+.sttrow span{flex:1}
+.sw{position:relative;display:inline-block;width:46px;height:26px;flex:none}
+.sw input{opacity:0;width:0;height:0}
+.kn{position:absolute;inset:0;background:#8887;border-radius:99px;transition:.2s;cursor:pointer}
+.kn::before{content:"";position:absolute;width:22px;height:22px;left:2px;top:2px;background:#fff;border-radius:50%;transition:.2s}
+.sw input:checked+.kn{background:#34c759}
+.sw input:checked+.kn::before{transform:translateX(20px)}
+#src:disabled{opacity:.5}
 </style>
 <div class=storrow><span>Storage</span><span id=storpct>–</span></div>
 <div class=bar><div id=storfill class=fill></div></div>
@@ -666,6 +730,7 @@ button{font-weight:600;cursor:pointer}
 <select id=src onchange=update()></select>
 <select id=tgt onchange=update()></select>
 <select id=res onchange=update()></select>
+<div class=sttrow><label class=sw><input type=checkbox id=stt onchange=update()><span class=kn></span></label><span>Transcribe Turkish audio (speech-to-text) instead of captions</span></div>
 <div id=sum></div>
 <button id=go type=button class=off onclick=start()>Start</button>
 </div>
@@ -676,7 +741,7 @@ button{font-weight:600;cursor:pointer}
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const ACT=["queued","downloading","translating","muxing"];
+const ACT=["queued","downloading","transcribing","translating","muxing"];
 let M=null,busy=false,tt,st,sa,SR=[];
 function toast(t){const e=$("toast");e.textContent=t;e.classList.add("on");clearTimeout(tt);tt=setTimeout(()=>e.classList.remove("on"),3200)}
 function reset(){M=null;$("info").classList.remove("on");$("cfg").classList.remove("on");$("sum").textContent=""}
@@ -716,25 +781,28 @@ function render(){
 }
 function same(){return $("src").value&&$("src").value.split("-")[0]===$("tgt").value}
 function problem(){
-  if(!M.subs.length)return "This video has no captions, so it can't be translated.";
+  const stt=$("stt").checked;
+  if(!stt&&!M.subs.length)return "This video has no captions - try the speech-to-text toggle instead.";
   if(!M.heights.length)return "No iPhone-compatible (H.264) resolutions found.";
-  if(!$("src").value||!$("tgt").value||!$("res").value)return "Select a source language, target language and resolution first.";
-  if(same())return "Source and target language are the same.";
+  if((!stt&&!$("src").value)||!$("tgt").value||!$("res").value)return "Select a source language, target language and resolution first.";
+  if(stt?$("tgt").value==="tr":same())return "Source and target language are the same.";
   if(busy)return "A job is already running.";
   return "";
 }
 function update(){
   if(!M)return;
+  const stt=$("stt").checked;
+  $("src").disabled=stt||!M.subs.length;
   const p=problem();$("go").classList.toggle("off",!!p);
-  const sn=$("src").selectedOptions[0],tn=$("tgt").selectedOptions[0];
-  if(same()&&$("res").value){$("sum").textContent="Source and target language are the same.";return}
-  if(p){$("sum").textContent=M.subs.length?"":p;return}
+  if(p){$("sum").textContent=p;return}
+  const sn=stt?{text:"Turkish (speech-to-text)"}:$("src").selectedOptions[0],tn=$("tgt").selectedOptions[0];
   const h=M.heights.find(x=>x.h==$("res").value);
   $("sum").textContent=`${sn.text} --> ${tn.text} \u2022 `+(M.speed&&h.size?"~"+dur(h.size/M.speed)+" to download":"download time n/a");
 }
 async function start(){
   const p=problem();if(p){toast(p);return}
-  const r=await fetch("/api/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({mid:M.mid,src:$("src").value,tgt:$("tgt").value,height:+$("res").value})});
+  const stt=$("stt").checked;
+  const r=await fetch("/api/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({mid:M.mid,src:stt?"tr":$("src").value,tgt:$("tgt").value,height:+$("res").value,stt})});
   const d=await r.json();if(!r.ok){toast(d.detail||"Could not start");return}
   reset();$("u").value="";busy=true;poll();
 }
