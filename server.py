@@ -83,6 +83,30 @@ def storage_info():  # disk usage of the filesystem holding data/, for the stora
     return {"total_gb": round(total / 1e9, 1), "free_gb": round(free / 1e9, 1),
             "used_gb": round(used / 1e9, 1), "pct": round(100 * used / total, 1) if total else 0}
 
+def probe_height(f):  # video height via ffprobe, for finished files without an info.json (made before it existed)
+    try: return int(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height",
+                                             "-of", "csv=p=0", str(f)], text=True, timeout=15).split()[0])
+    except Exception: return 0
+
+def storage_items():  # finished videos on disk, newest first, for the Manage storage page; the running job's folder is skipped
+    items = []
+    for d in list(DATA.iterdir()):
+        try:
+            x = jobs.get(d.name)
+            if not d.is_dir() or d.name == cur["j"] or (x and x["status"] in ACTIVE): continue
+            mp4 = sorted(d.glob("*.mp4"), key=lambda f: f.stat().st_size)
+            if not mp4: continue
+            f = mp4[-1]  # the finished file is the biggest mp4 in the folder
+            try: info = json.loads((d / "info.json").read_text())
+            except Exception:
+                info = {"name": re.sub(r"_[A-Z]{2}$", "", f.stem), "height": probe_height(f), "done_t": f.stat().st_mtime}
+                try: (d / "info.json").write_text(json.dumps(info))  # remember it so the probe runs once
+                except Exception: pass
+            items.append({"id": d.name, "name": info.get("name") or f.stem, "height": info.get("height") or 0,
+                          "bytes": f.stat().st_size, "t": info.get("done_t") or f.stat().st_mtime})
+        except Exception: continue  # a folder deleted mid-scan
+    return sorted(items, key=lambda i: -i["t"])
+
 def fmt_views(n):  # 1_500_000 -> "1.5M", 950_000 -> "950k", 800 -> "800"
     try: n = int(n)
     except (TypeError, ValueError): return ""
@@ -573,6 +597,8 @@ def run(j):
             raise RuntimeError("Disk full while merging" if "No space left" in err
                                else "Merge failed: " + (err.strip().splitlines() or ["ffmpeg error"])[-1][:120])
         kv(j, final_bytes=out.stat().st_size)
+        try: (d / "info.json").write_text(json.dumps({"name": v.stem, "height": J["height"], "tgt": J["tgt"], "done_t": time.time()}))
+        except Exception: pass  # only used by the Manage storage page
         log.unlink(missing_ok=True)
         v.unlink()
         upd(j, status="done", pct=100, stage="", detail="", ind=False, file=out.name, note=" ".join(x for x in (f"({bad} lines may be inaccurate)" if bad else "", gapn) if x))
@@ -726,6 +752,9 @@ def lst(): return sorted(jobs.values(), key=lambda x: -x["t"])
 @app.get("/api/storage")
 def storage_ep(): return storage_info()
 
+@app.get("/api/storage/items")
+def storage_items_ep(): return storage_items()
+
 @app.get("/ca.crt")
 def ca():  # install this once on the iPhone so the https address shows as secure (public part only, never the key)
     f = CERT / "ca.crt"
@@ -778,6 +807,9 @@ button{font-weight:600;cursor:pointer}
 .storrow{display:flex;justify-content:space-between;font-size:13px;opacity:.85;margin-top:2px}
 .fill.warn{background:#d97706}
 .fill.crit{background:#dc2626}
+.storbar{display:flex;align-items:center;gap:10px}
+.storbar .bar{flex:1}
+.mng{flex:none;font-size:13px;font-weight:600;color:#3b82f6;text-decoration:none;border:1px solid #8886;border-radius:8px;padding:6px 10px;white-space:nowrap}
 .sttrow{display:flex;align-items:center;gap:10px;font-size:14px;margin:10px 0}
 .sttrow span{flex:1}
 .sw{position:relative;display:inline-block;width:46px;height:26px;flex:none}
@@ -789,7 +821,7 @@ button{font-weight:600;cursor:pointer}
 #src:disabled{opacity:.5}
 </style>
 <div class=storrow><span>Storage</span><span id=storpct>–</span></div>
-<div class=bar><div id=storfill class=fill></div></div>
+<div class=storbar><div class=bar><div id=storfill class=fill></div></div><a class=mng href="/storage">Manage storage</a></div>
 <h2>Video subtitles</h2>
 <input id=sq type=search placeholder="Search YouTube" autocomplete=off oninput=sdeb()>
 <div id=sres></div>
@@ -920,6 +952,52 @@ if(location.protocol==="http:")$("https").innerHTML='<a href="/ca.crt">Install H
 setInterval(poll,2000);poll();
 </script>"""
 
+STORAGE_PAGE = r"""<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
+<meta name=color-scheme content="light dark"><title>Manage storage</title>
+<style>
+body{font:16px system-ui;max-width:560px;margin:auto;padding:16px}
+.back{display:inline-block;font-size:15px;color:#3b82f6;text-decoration:none;margin:4px 0 8px}
+.bar{background:#8883;border-radius:99px;height:14px;overflow:hidden;margin:8px 0}
+.fill{background:#2563eb;height:100%;transition:width 1s linear}
+.fill.warn{background:#d97706}
+.fill.crit{background:#dc2626}
+.storrow{display:flex;justify-content:space-between;font-size:13px;opacity:.85;margin-top:2px}
+.sum{font-size:14px;opacity:.85;margin:14px 2px 6px}
+.it{border:1px solid #8886;border-radius:10px;padding:12px;margin:10px 0;word-break:break-word}
+.meta{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:14px;opacity:.85;margin-top:6px}
+.none{font-size:14px;opacity:.7;padding:6px 2px}
+</style>
+<a class=back href="/">&larr; Back</a>
+<h2>Manage storage</h2>
+<div class=storrow><span>Storage</span><span id=storpct>–</span></div>
+<div class=bar><div id=storfill class=fill></div></div>
+<div id=sum class=sum></div>
+<div id=items></div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const gb=b=>!b?"0 MB":b>=1e9?(b/1e9).toFixed(1)+" GB":Math.round(b/1e6)+" MB";
+const when=t=>new Date(Math.round(t/60)*60000).toLocaleString("en-US",{month:"short",day:"numeric",year:"numeric",hour:"numeric",minute:"2-digit",hour12:true});
+async function load(){
+  try{
+    const s=await(await fetch("/api/storage")).json();
+    $("storfill").style.width=s.pct+"%";
+    $("storfill").className="fill"+(s.pct>=90?" crit":s.pct>=75?" warn":"");
+    $("storpct").textContent=`${s.used_gb} GB / ${s.total_gb} GB (${s.pct}%)`;
+  }catch(e){}
+  try{
+    const list=await(await fetch("/api/storage/items")).json();
+    const tot=list.reduce((a,x)=>a+x.bytes,0);
+    $("sum").textContent=list.length?`${list.length} downloaded video${list.length==1?"":"s"} \u2022 ${gb(tot)}`:"";
+    $("items").innerHTML=list.length?list.map(x=>`<div class=it><b>${esc((x.name||"").replace(/_/g," "))}</b><div class=meta><span>${x.height?x.height+"p":"quality n/a"}</span><span>${gb(x.bytes)}</span><span>${when(x.t)}</span></div></div>`).join(""):'<div class=none>No downloaded videos yet.</div>';
+  }catch(e){}
+}
+load();setInterval(load,10000);
+</script>"""
+
 @app.get("/", response_class=HTMLResponse)
 def index():
     return PAGE.replace("{{HTTPS_PORT}}", str(HTTPS_PORT))
+
+@app.get("/storage", response_class=HTMLResponse)
+def storage_page(): return STORAGE_PAGE
