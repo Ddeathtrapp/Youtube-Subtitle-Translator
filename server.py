@@ -63,6 +63,23 @@ def busy(): return cur["j"] is not None or any(x["status"] in ACTIVE for x in jo
 def free_bytes():
     s = os.statvfs(DATA); return s.f_bavail * s.f_frsize
 
+def storage_info():  # disk usage of the filesystem holding data/, for the storage bar on the page
+    s = os.statvfs(DATA)
+    total, free = s.f_blocks * s.f_frsize, s.f_bavail * s.f_frsize
+    used = max(total - free, 0)
+    return {"total_gb": round(total / 1e9, 1), "free_gb": round(free / 1e9, 1),
+            "used_gb": round(used / 1e9, 1), "pct": round(100 * used / total, 1) if total else 0}
+
+def fmt_views(n):  # 1_500_000 -> "1.5M", 950_000 -> "950k", 800 -> "800"
+    try: n = int(n)
+    except (TypeError, ValueError): return ""
+    if n <= 0: return "" if not n else str(n)
+    unit, scale = ("M", 1_000_000) if n >= 1_000_000 else ("k", 1_000) if n >= 1_000 else ("", 1)
+    if not unit: return str(n)
+    v = f"{n / scale:.1f}"
+    if v.endswith(".0"): v = v[:-2]
+    return v + unit
+
 def gb(n): return f"{n / 1e9:.1f} GB"
 
 def dsize(d): return sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
@@ -447,6 +464,7 @@ def run(j):
         try: perf_log(j)
         except Exception: pass
         meta.pop(jobs[j].get("mid"), None)  # free the video info as soon as the job ends
+        if jobs.get(j, {}).get("status") == "stopped": jobs.pop(j, None)  # stopped jobs are removed, not just marked
 
 def worker():
     while True:
@@ -543,8 +561,8 @@ def search(q: str = ""):
     except Exception: raise HTTPException(502, "Search failed (try again, or update yt-dlp)")
     finally: slock.release()
     res = [{"id": e["id"], "title": e.get("title") or "", "channel": e.get("channel") or e.get("uploader") or "",
-            "dur": fmt_dur(int(e.get("duration") or 0)) or "live", "thumb": f"https://i.ytimg.com/vi/{e['id']}/mqdefault.jpg",
-            "url": f"https://www.youtube.com/watch?v={e['id']}"}
+            "dur": fmt_dur(int(e.get("duration") or 0)) or "live", "views": fmt_views(e.get("view_count")),
+            "thumb": f"https://i.ytimg.com/vi/{e['id']}/mqdefault.jpg", "url": f"https://www.youtube.com/watch?v={e['id']}"}
            for e in out.get("entries") or [] if len(e.get("id") or "") == 11]
     sc[key] = (now, res)
     while len(sc) > 20: sc.pop(min(sc, key=lambda k: sc[k][0]))
@@ -580,6 +598,9 @@ def stop(j: str):
 
 @app.get("/api/jobs")
 def lst(): return sorted(jobs.values(), key=lambda x: -x["t"])
+
+@app.get("/api/storage")
+def storage_ep(): return storage_info()
 
 @app.get("/ca.crt")
 def ca():  # install this once on the iPhone so the https address shows as secure (public part only, never the key)
@@ -630,7 +651,12 @@ button{font-weight:600;cursor:pointer}
 .sr img{width:120px;aspect-ratio:16/9;object-fit:cover;border-radius:8px;flex:none;background:#8883}
 .sr div{font-size:14px;min-width:0;word-break:break-word}.sr small{opacity:.7;display:block;margin-top:2px}
 .none{font-size:14px;opacity:.7;padding:6px 2px}
+.storrow{display:flex;justify-content:space-between;font-size:13px;opacity:.85;margin-top:2px}
+.fill.warn{background:#d97706}
+.fill.crit{background:#dc2626}
 </style>
+<div class=storrow><span>Storage</span><span id=storpct>–</span></div>
+<div class=bar><div id=storfill class=fill></div></div>
 <h2>Video subtitles</h2>
 <input id=sq type=search placeholder="Search YouTube" autocomplete=off oninput=sdeb()>
 <div id=sres></div>
@@ -665,7 +691,7 @@ async function search(q){
     const r=await fetch("/api/search?q="+encodeURIComponent(q),{signal:sa.signal});
     const d=await r.json();if(!r.ok)throw new Error(d.detail||"Search failed");
     SR=d;
-    $("sres").innerHTML=d.length?d.map((v,i)=>`<div class=sr onclick="pick(${i})"><img loading=lazy src="${esc(v.thumb)}"><div><b>${esc(v.title)}</b><small>${esc(v.channel)} &bull; ${esc(v.dur)}</small></div></div>`).join(""):'<div class=none>No results</div>';
+    $("sres").innerHTML=d.length?d.map((v,i)=>`<div class=sr onclick="pick(${i})"><img loading=lazy src="${esc(v.thumb)}"><div><b>${esc(v.title)}</b><small>${esc(v.channel)} &bull; ${esc(v.dur)}${v.views?" &bull; "+esc(v.views)+" views":""}</small></div></div>`).join(""):'<div class=none>No results</div>';
   }catch(e){if(e.name!=="AbortError"){$("sres").innerHTML="";toast(e.message)}}
 }
 function pick(i){const v=SR[i];if(!v)return;$("u").value=v.url;$("sq").value="";clearSearch();submit()}
@@ -724,7 +750,7 @@ function paint(j){
   }
   const act=ACT.includes(j.status),gone=j.status==="deleted"||j.status==="expired";
   e.c.classList.toggle("old",gone);
-  e.nm.textContent=j.name||j.url;
+  e.nm.textContent=j.name?j.name.replace(/_/g," "):j.url;
   e.st.textContent=gone?j.status:(act&&j.stage||j.status)+(act&&j.detail?" \u2022 "+j.detail:"");
   e.pc.textContent=gone?"":j.pct+"%";
   e.bar.style.display=gone?"none":"";
@@ -739,8 +765,16 @@ async function poll(){
   try{
     const list=await(await fetch("/api/jobs")).json();
     busy=list.some(x=>ACT.includes(x.status));
+    const ids=new Set(list.map(x=>x.id));
+    for(const id in D) if(!ids.has(id)){D[id].c.remove();delete D[id]}
     list.slice().reverse().forEach(paint);
     update();
+  }catch(e){}
+  try{
+    const s=await(await fetch("/api/storage")).json();
+    $("storfill").style.width=s.pct+"%";
+    $("storfill").className="fill"+(s.pct>=90?" crit":s.pct>=75?" warn":"");
+    $("storpct").textContent=`${s.used_gb} GB / ${s.total_gb} GB (${s.pct}%)`;
   }catch(e){}
 }
 $("u").addEventListener("keydown",e=>{if(e.key==="Enter")submit()});
