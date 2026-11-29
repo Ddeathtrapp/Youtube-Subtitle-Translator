@@ -5,3 +5,6 @@ ctranslate2
 transformers
 huggingface_hub
 faster-whisper
+# PyAV 19 (2026-09-29) removed an argument faster-whisper 1.2.1 still passes, so STT fails with
+# "open() got an unexpected keyword argument 'metadata_errors'". Lift this once faster-whisper fixes it.
+av<19
