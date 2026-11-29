@@ -44,7 +44,14 @@ THREADS = int(os.environ.get("NLLB_THREADS", os.cpu_count() or 2))
 STT_MODEL = os.environ.get("STT_MODEL", "RsGoksel/RsGoksel_ITU_Mainframe-ct2")
 STT_COMPUTE = os.environ.get("STT_COMPUTE", "int8")
 STT_BEAM = int(os.environ.get("STT_BEAM", "1"))
-ACTIVE = ("queued", "downloading", "transcribing", "translating", "muxing")
+# Caption-gap scan (measure only, no transcribing): finds stretches with no caption, checks them for speech
+# with a voice detector, and logs the totals so we can see how much speech the captions miss.
+GAP_SCAN = os.environ.get("GAP_SCAN", "1") == "1"            # GAP_SCAN=0 turns the scan off
+GAP_MIN = float(os.environ.get("GAP_MIN", "4"))              # a caption-free stretch must be this long (s) to be checked
+GAP_PAD = float(os.environ.get("GAP_PAD", "0.5"))            # a caption counts as covering this much time on each side
+GAP_SCAN_MAX = float(os.environ.get("GAP_SCAN_MAX", "600"))  # stop scanning after this many seconds
+STT_RTF = float(os.environ.get("STT_RTF", "0.36"))           # measured: audio seconds transcribed per second of work
+ACTIVE = ("queued", "downloading", "scanning", "transcribing", "translating", "muxing")
 
 app = FastAPI()
 jobs, meta, q, procs, cancels = {}, {}, queue.Queue(), {}, set()
@@ -75,6 +82,30 @@ def storage_info():  # disk usage of the filesystem holding data/, for the stora
     used = max(total - free, 0)
     return {"total_gb": round(total / 1e9, 1), "free_gb": round(free / 1e9, 1),
             "used_gb": round(used / 1e9, 1), "pct": round(100 * used / total, 1) if total else 0}
+
+def probe_height(f):  # video height via ffprobe, for finished files without an info.json (made before it existed)
+    try: return int(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=height",
+                                             "-of", "csv=p=0", str(f)], text=True, timeout=15).split()[0])
+    except Exception: return 0
+
+def storage_items():  # finished videos on disk, newest first, for the Manage storage page; the running job's folder is skipped
+    items = []
+    for d in list(DATA.iterdir()):
+        try:
+            x = jobs.get(d.name)
+            if not d.is_dir() or d.name == cur["j"] or (x and x["status"] in ACTIVE): continue
+            mp4 = sorted(d.glob("*.mp4"), key=lambda f: f.stat().st_size)
+            if not mp4: continue
+            f = mp4[-1]  # the finished file is the biggest mp4 in the folder
+            try: info = json.loads((d / "info.json").read_text())
+            except Exception:
+                info = {"name": re.sub(r"_[A-Z]{2}$", "", f.stem), "height": probe_height(f), "done_t": f.stat().st_mtime}
+                try: (d / "info.json").write_text(json.dumps(info))  # remember it so the probe runs once
+                except Exception: pass
+            items.append({"id": d.name, "name": info.get("name") or f.stem, "height": info.get("height") or 0,
+                          "bytes": f.stat().st_size, "t": info.get("done_t") or f.stat().st_mtime})
+        except Exception: continue  # a folder deleted mid-scan
+    return sorted(items, key=lambda i: -i["t"])
 
 def fmt_views(n):  # 1_500_000 -> "1.5M", 950_000 -> "950k", 800 -> "800"
     try: n = int(n)
@@ -371,6 +402,62 @@ def stt_transcribe(path, j, pct0, pct1):  # speech-to-text on the video's own au
     finally:
         del model; gc.collect()
 
+def cue_span(tr):  # "00:01:02,500 --> 00:01:04,000" -> (62.5, 64.0)
+    def sec(x):
+        h, m, s = x.strip().split()[0].replace(",", ".").split(":")
+        return int(h) * 3600 + int(m) * 60 + float(s)
+    a, b = tr.split("-->")
+    return sec(a), sec(b)
+
+def find_gaps(cues, dur):  # stretches (start, end) with no caption, at least GAP_MIN long
+    merged = []
+    for s, e in sorted(cue_span(c[0]) for c in cues):
+        s, e = s - GAP_PAD, e + GAP_PAD
+        if merged and s <= merged[-1][1]: merged[-1][1] = max(merged[-1][1], e)
+        else: merged.append([s, e])
+    gaps, prev = [], 0.0
+    for s, e in merged:
+        if s - prev >= GAP_MIN: gaps.append((prev, s))
+        prev = max(prev, e)
+    if dur and dur - prev >= GAP_MIN: gaps.append((prev, float(dur)))
+    return gaps
+
+def decode_range(path, start, length):  # 16 kHz mono float32 of one slice of audio, via our own ffmpeg (no PyAV)
+    import numpy as np
+    out = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{start:.2f}", "-t", f"{length:.2f}", "-i", str(path),
+                          "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"], capture_output=True, timeout=300).stdout
+    return np.frombuffer(out, dtype=np.float32)
+
+def vad_speech(audio):  # speech spans (start_s, end_s) inside a clip, from faster-whisper's bundled Silero voice detector
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+    ts = get_speech_timestamps(audio, VadOptions(threshold=0.5, min_speech_duration_ms=400, min_silence_duration_ms=500, speech_pad_ms=100))
+    return [(t["start"] / 16000, t["end"] / 16000) for t in ts]
+
+def scan_gaps(path, cues, j):  # returns a short note for the job card; details go to logs/gaps.jsonl
+    gaps = find_gaps(cues, jobs[j]["dur"])
+    upd(j, status="scanning", stage="Scanning caption gaps", detail=f"0/{len(gaps)} gaps", ind=True)
+    mk(j, "gap_scan_start")
+    t0, rows, capped = time.time(), [], False
+    for k, (gs, ge) in enumerate(gaps):
+        chk(j)
+        sp, a = 0.0, gs
+        while a < ge and not capped:  # long gaps are read in 2-minute slices to keep RAM small
+            if time.time() - t0 > GAP_SCAN_MAX: capped = True; break
+            n = min(120.0, ge - a)
+            sp += sum(y - x for x, y in vad_speech(decode_range(path, a, n)))
+            a += n
+        if capped: break
+        rows.append([round(gs, 1), round(ge, 1), round(sp, 1)])
+        upd(j, detail=f"{k + 1}/{len(gaps)} gaps")
+    mk(j, "gap_scan_done")
+    speech = sum(r[2] for r in rows); withsp = sum(1 for r in rows if r[2] >= 1.0)
+    kv(j, gaps_found=len(gaps), gap_total_s=round(sum(e - s for s, e in gaps)), gaps_scanned=len(rows), gap_speech_s=round(speech, 1),
+       gaps_with_speech=withsp, gap_scan_s=round(time.time() - t0, 1), gap_scan_capped=capped, est_packed_stt_min=round(speech / STT_RTF / 60, 1))
+    jl("gaps.jsonl", {"id": j, "title": jobs[j]["name"], "dur": jobs[j]["dur"], "cues": len(cues), "gap_min": GAP_MIN, "gap_pad": GAP_PAD,
+                      "capped": capped, "gaps": rows})  # each gap: [start_s, end_s, speech_s]
+    if not gaps: return "No caption gaps found"
+    return f"Missed speech: {speech / 60:.1f} min in {withsp} gaps" + (" (scan stopped early)" if capped else "")
+
 def has_text(s): return any(c.isalpha() for c in s)  # skips music notes, sound symbols, blanks
 
 def suspicious(s, o):  # empty, left untranslated, or stuck in a repeat loop
@@ -471,6 +558,12 @@ def run(j):
             cues = parse_srt(subs[0])
         kv(j, video_bytes=v.stat().st_size, cues=len(cues), chars=sum(len(c[1]) for c in cues)); mk(j, "captions_parsed")
         chk(j)
+        gapn = ""
+        if GAP_SCAN and not J["stt"]:  # measure-only for now; a scan failure never fails the job
+            try: gapn = scan_gaps(v, cues, j)
+            except Exception as e:
+                if j in cancels: raise
+                kv(j, gap_scan_error=repr(e)[:120])
         upd(j, status="translating", stage="Loading translation model", pct=BP["nload"], detail="", ind=True)
         tr, bad = translate([c[1] for c in cues], j, J["src"], J["tgt"], pct0=BP["nload"])
         srt = d / "tr.srt"
@@ -504,9 +597,11 @@ def run(j):
             raise RuntimeError("Disk full while merging" if "No space left" in err
                                else "Merge failed: " + (err.strip().splitlines() or ["ffmpeg error"])[-1][:120])
         kv(j, final_bytes=out.stat().st_size)
+        try: (d / "info.json").write_text(json.dumps({"name": v.stem, "height": J["height"], "tgt": J["tgt"], "done_t": time.time()}))
+        except Exception: pass  # only used by the Manage storage page
         log.unlink(missing_ok=True)
         v.unlink()
-        upd(j, status="done", pct=100, stage="", detail="", ind=False, file=out.name, note=f"({bad} lines may be inaccurate)" if bad else "")
+        upd(j, status="done", pct=100, stage="", detail="", ind=False, file=out.name, note=" ".join(x for x in (f"({bad} lines may be inaccurate)" if bad else "", gapn) if x))
     except Exception as e:
         procs.pop(j, None); shutil.rmtree(d, ignore_errors=True)
         full = (isinstance(e, OSError) and e.errno == errno.ENOSPC) or "No space left" in str(e)
@@ -657,6 +752,9 @@ def lst(): return sorted(jobs.values(), key=lambda x: -x["t"])
 @app.get("/api/storage")
 def storage_ep(): return storage_info()
 
+@app.get("/api/storage/items")
+def storage_items_ep(): return storage_items()
+
 @app.get("/ca.crt")
 def ca():  # install this once on the iPhone so the https address shows as secure (public part only, never the key)
     f = CERT / "ca.crt"
@@ -709,6 +807,9 @@ button{font-weight:600;cursor:pointer}
 .storrow{display:flex;justify-content:space-between;font-size:13px;opacity:.85;margin-top:2px}
 .fill.warn{background:#d97706}
 .fill.crit{background:#dc2626}
+.storbar{display:flex;align-items:center;gap:10px}
+.storbar .bar{flex:1}
+.mng{flex:none;font-size:13px;font-weight:600;color:#3b82f6;text-decoration:none;border:1px solid #8886;border-radius:8px;padding:6px 10px;white-space:nowrap}
 .sttrow{display:flex;align-items:center;gap:10px;font-size:14px;margin:10px 0}
 .sttrow span{flex:1}
 .sw{position:relative;display:inline-block;width:46px;height:26px;flex:none}
@@ -720,7 +821,7 @@ button{font-weight:600;cursor:pointer}
 #src:disabled{opacity:.5}
 </style>
 <div class=storrow><span>Storage</span><span id=storpct>–</span></div>
-<div class=bar><div id=storfill class=fill></div></div>
+<div class=storbar><div class=bar><div id=storfill class=fill></div></div><a class=mng href="/storage">Manage storage</a></div>
 <h2>Video subtitles</h2>
 <input id=sq type=search placeholder="Search YouTube" autocomplete=off oninput=sdeb()>
 <div id=sres></div>
@@ -741,7 +842,7 @@ button{font-weight:600;cursor:pointer}
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-const ACT=["queued","downloading","transcribing","translating","muxing"];
+const ACT=["queued","downloading","scanning","transcribing","translating","muxing"];
 let M=null,busy=false,tt,st,sa,SR=[];
 function toast(t){const e=$("toast");e.textContent=t;e.classList.add("on");clearTimeout(tt);tt=setTimeout(()=>e.classList.remove("on"),3200)}
 function reset(){M=null;$("info").classList.remove("on");$("cfg").classList.remove("on");$("sum").textContent=""}
@@ -851,6 +952,52 @@ if(location.protocol==="http:")$("https").innerHTML='<a href="/ca.crt">Install H
 setInterval(poll,2000);poll();
 </script>"""
 
+STORAGE_PAGE = r"""<!doctype html><meta name=viewport content="width=device-width,initial-scale=1">
+<meta name=color-scheme content="light dark"><title>Manage storage</title>
+<style>
+body{font:16px system-ui;max-width:560px;margin:auto;padding:16px}
+.back{display:inline-block;font-size:15px;color:#3b82f6;text-decoration:none;margin:4px 0 8px}
+.bar{background:#8883;border-radius:99px;height:14px;overflow:hidden;margin:8px 0}
+.fill{background:#2563eb;height:100%;transition:width 1s linear}
+.fill.warn{background:#d97706}
+.fill.crit{background:#dc2626}
+.storrow{display:flex;justify-content:space-between;font-size:13px;opacity:.85;margin-top:2px}
+.sum{font-size:14px;opacity:.85;margin:14px 2px 6px}
+.it{border:1px solid #8886;border-radius:10px;padding:12px;margin:10px 0;word-break:break-word}
+.meta{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:14px;opacity:.85;margin-top:6px}
+.none{font-size:14px;opacity:.7;padding:6px 2px}
+</style>
+<a class=back href="/">&larr; Back</a>
+<h2>Manage storage</h2>
+<div class=storrow><span>Storage</span><span id=storpct>–</span></div>
+<div class=bar><div id=storfill class=fill></div></div>
+<div id=sum class=sum></div>
+<div id=items></div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const gb=b=>!b?"0 MB":b>=1e9?(b/1e9).toFixed(1)+" GB":Math.round(b/1e6)+" MB";
+const when=t=>new Date(Math.round(t/60)*60000).toLocaleString("en-US",{month:"short",day:"numeric",year:"numeric",hour:"numeric",minute:"2-digit",hour12:true});
+async function load(){
+  try{
+    const s=await(await fetch("/api/storage")).json();
+    $("storfill").style.width=s.pct+"%";
+    $("storfill").className="fill"+(s.pct>=90?" crit":s.pct>=75?" warn":"");
+    $("storpct").textContent=`${s.used_gb} GB / ${s.total_gb} GB (${s.pct}%)`;
+  }catch(e){}
+  try{
+    const list=await(await fetch("/api/storage/items")).json();
+    const tot=list.reduce((a,x)=>a+x.bytes,0);
+    $("sum").textContent=list.length?`${list.length} downloaded video${list.length==1?"":"s"} \u2022 ${gb(tot)}`:"";
+    $("items").innerHTML=list.length?list.map(x=>`<div class=it><b>${esc((x.name||"").replace(/_/g," "))}</b><div class=meta><span>${x.height?x.height+"p":"quality n/a"}</span><span>${gb(x.bytes)}</span><span>${when(x.t)}</span></div></div>`).join(""):'<div class=none>No downloaded videos yet.</div>';
+  }catch(e){}
+}
+load();setInterval(load,10000);
+</script>"""
+
 @app.get("/", response_class=HTMLResponse)
 def index():
     return PAGE.replace("{{HTTPS_PORT}}", str(HTTPS_PORT))
+
+@app.get("/storage", response_class=HTMLResponse)
+def storage_page(): return STORAGE_PAGE
