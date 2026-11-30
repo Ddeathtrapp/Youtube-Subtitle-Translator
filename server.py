@@ -50,6 +50,8 @@ GAP_SCAN = os.environ.get("GAP_SCAN", "1") == "1"            # GAP_SCAN=0 turns 
 GAP_MIN = float(os.environ.get("GAP_MIN", "4"))              # a caption-free stretch must be this long (s) to be checked
 GAP_PAD = float(os.environ.get("GAP_PAD", "0.5"))            # a caption counts as covering this much time on each side
 GAP_SCAN_MAX = float(os.environ.get("GAP_SCAN_MAX", "600"))  # stop scanning after this many seconds
+GAP_V2 = os.environ.get("GAP_V2", "1") == "1"                # also run the "wider check" (measure-only, logged next to the first scan)
+GAP_CHARS_PER_S = float(os.environ.get("GAP_CHARS_PER_S", "14"))  # wider check: a speech caption only counts for ~this many characters a second
 STT_RTF = float(os.environ.get("STT_RTF", "0.36"))           # measured: audio seconds transcribed per second of work
 ACTIVE = ("queued", "downloading", "scanning", "transcribing", "translating", "muxing")
 
@@ -422,6 +424,25 @@ def find_gaps(cues, dur):  # stretches (start, end) with no caption, at least GA
     if dur and dur - prev >= GAP_MIN: gaps.append((prev, float(dur)))
     return gaps
 
+SOUND_TAG = re.compile(r"^\s*(\[[^\]]*\]\s*|♪[^♪]*♪?\s*|\([^)]*\)\s*)+$")  # a caption that is only [Music], [Applause], ♪ lyrics ♪, (..)
+
+def find_gaps_wide(cues, dur):  # the "wider check": same rules as find_gaps, except sound-tag captions don't count as dialogue and a
+    spans = []                  # speech caption only counts for ~GAP_CHARS_PER_S characters a second, so a caption that lingers can't hide a gap
+    for tr, tx in cues:
+        if SOUND_TAG.match(tx): continue
+        a, b = cue_span(tr); spans.append((a, min(b, a + 1.2 + len(tx) / GAP_CHARS_PER_S)))
+    merged = []
+    for s, e in sorted(spans):
+        s, e = s - GAP_PAD, e + GAP_PAD
+        if merged and s <= merged[-1][1]: merged[-1][1] = max(merged[-1][1], e)
+        else: merged.append([s, e])
+    gaps, prev = [], 0.0
+    for s, e in merged:
+        if s - prev >= GAP_MIN: gaps.append((prev, s))
+        prev = max(prev, e)
+    if dur and dur - prev >= GAP_MIN: gaps.append((prev, float(dur)))
+    return gaps
+
 def decode_range(path, start, length):  # 16 kHz mono float32 of one slice of audio, via our own ffmpeg (no PyAV)
     import numpy as np
     out = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{start:.2f}", "-t", f"{length:.2f}", "-i", str(path),
@@ -453,10 +474,39 @@ def scan_gaps(path, cues, j):  # returns a short note for the job card; details 
     speech = sum(r[2] for r in rows); withsp = sum(1 for r in rows if r[2] >= 1.0)
     kv(j, gaps_found=len(gaps), gap_total_s=round(sum(e - s for s, e in gaps)), gaps_scanned=len(rows), gap_speech_s=round(speech, 1),
        gaps_with_speech=withsp, gap_scan_s=round(time.time() - t0, 1), gap_scan_capped=capped, est_packed_stt_min=round(speech / STT_RTF / 60, 1))
+    wide = scan_wider(path, cues, j, rows) if GAP_V2 and not capped else None  # logged next to, never instead of, the first scan
     jl("gaps.jsonl", {"id": j, "title": jobs[j]["name"], "dur": jobs[j]["dur"], "cues": len(cues), "gap_min": GAP_MIN, "gap_pad": GAP_PAD,
-                      "capped": capped, "gaps": rows})  # each gap: [start_s, end_s, speech_s]
+                      "capped": capped, "gaps": rows, "v2": wide})  # each gap: [start_s, end_s, speech_s]
     if not gaps: return "No caption gaps found"
     return f"Missed speech: {speech / 60:.1f} min in {withsp} gaps" + (" (scan stopped early)" if capped else "")
+
+def scan_wider(path, cues, j, rows):  # measure-only: extra candidate gaps; parts the first scan already measured are reused, not re-read
+    wide = find_gaps_wide(cues, jobs[j]["dur"])  # every first-scan gap lies inside one of these, since this check counts as less coverage
+    upd(j, stage="Scanning caption gaps (wider check)", detail=f"0/{len(wide)} gaps", ind=True)
+    t0, out, capped = time.time(), [], False
+    def speech(a, b):
+        nonlocal capped
+        sp = 0.0
+        while a < b and not capped:
+            if time.time() - t0 > GAP_SCAN_MAX: capped = True; break
+            n = min(120.0, b - a)
+            sp += sum(y - x for x, y in vad_speech(decode_range(path, a, n)))
+            a += n
+        return sp
+    for k, (cs, ce) in enumerate(wide):
+        chk(j)
+        inner = [r for r in rows if r[0] >= cs - 0.2 and r[1] <= ce + 0.2]  # gaps measured by the first scan
+        sp, new, a = sum(r[2] for r in inner), (ce - cs) - sum(r[1] - r[0] for r in inner), cs
+        for r in inner + [[ce, ce]]:  # read only the stretches in between
+            if r[0] - a >= 0.5: sp += speech(a, r[0])
+            a = max(a, r[1])
+        if capped: break
+        out.append([round(cs, 1), round(ce, 1), round(sp, 1), round(max(new, 0), 1)])  # [start, end, speech_s, seconds_not_in_first_scan]
+        upd(j, detail=f"{k + 1}/{len(wide)} gaps")
+    mk(j, "gap_scan_wide_done")
+    kv(j, gapsC_found=len(wide), gapsC_total_s=round(sum(e - s for s, e in wide)), gapsC_scanned=len(out), gapsC_speech_s=round(sum(r[2] for r in out), 1),
+       gapsC_with_speech=sum(1 for r in out if r[2] >= 1.0), gapsC_new_s=round(sum(r[3] for r in out)), gapsC_scan_s=round(time.time() - t0, 1), gapsC_capped=capped)
+    return {"rule": f"no sound-tag captions; a speech caption counts for 1.2 s + chars/{GAP_CHARS_PER_S:g}", "capped": capped, "gaps": out}
 
 def has_text(s): return any(c.isalpha() for c in s)  # skips music notes, sound symbols, blanks
 
@@ -755,6 +805,17 @@ def storage_ep(): return storage_info()
 @app.get("/api/storage/items")
 def storage_items_ep(): return storage_items()
 
+@app.post("/api/storage/{j}/delete")
+def storage_delete(j: str):  # delete one finished video (its whole folder) from the Manage storage page
+    d = DATA / j
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", j) or not d.is_dir(): raise HTTPException(404, "Video not found")
+    x = jobs.get(j)
+    if j == cur["j"] or (x and x["status"] in ACTIVE): raise HTTPException(409, "That job is still running - stop it first")
+    freed = dsize(d)
+    shutil.rmtree(d, ignore_errors=True)
+    if x: x.update(status="deleted", file="", stage="", ind=False, msg="Deleted")  # its card on the main page shows it as deleted
+    return {"ok": True, "freed": freed}
+
 @app.get("/ca.crt")
 def ca():  # install this once on the iPhone so the https address shows as secure (public part only, never the key)
     f = CERT / "ca.crt"
@@ -963,7 +1024,19 @@ body{font:16px system-ui;max-width:560px;margin:auto;padding:16px}
 .fill.crit{background:#dc2626}
 .storrow{display:flex;justify-content:space-between;font-size:13px;opacity:.85;margin-top:2px}
 .sum{font-size:14px;opacity:.85;margin:14px 2px 6px}
-.it{border:1px solid #8886;border-radius:10px;padding:12px;margin:10px 0;word-break:break-word}
+.it{border:1px solid #8886;border-radius:10px;padding:12px;margin:10px 0;word-break:break-word;display:flex;align-items:center;gap:10px}
+.tx{flex:1;min-width:0}
+button{font:inherit;cursor:pointer;border-radius:8px;border:1px solid #8886;padding:12px;background:none;color:inherit}
+.tr{flex:none;width:44px;height:44px;padding:0;display:flex;align-items:center;justify-content:center;color:#dc2626;border-radius:10px}
+.ov{position:fixed;inset:0;background:#000a;display:none;align-items:center;justify-content:center;padding:20px}
+.ov.on{display:flex}
+.box{background:Canvas;color:CanvasText;border:1px solid #8886;border-radius:14px;padding:18px;max-width:340px;width:100%;word-break:break-word}
+.box .nm{margin:8px 0;font-weight:600}
+.box .sm{font-size:14px;opacity:.75}
+.box .err{font-size:14px;color:#dc2626;margin-top:8px}
+.btns{display:flex;gap:10px;margin-top:16px}
+.btns button{flex:1;font-weight:600}
+.btns .del{background:#dc2626;color:#fff;border-color:#dc2626}
 .meta{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:14px;opacity:.85;margin-top:6px}
 .none{font-size:14px;opacity:.7;padding:6px 2px}
 </style>
@@ -973,6 +1046,8 @@ body{font:16px system-ui;max-width:560px;margin:auto;padding:16px}
 <div class=bar><div id=storfill class=fill></div></div>
 <div id=sum class=sum></div>
 <div id=items></div>
+<div id=dlg class=ov><div class=box><b>Delete this video?</b><div id=dname class=nm></div><div class=sm>This permanently removes the file from the server. It can't be undone.</div><div id=derr class=err></div>
+<div class=btns><button id=dno type=button onclick=closeDlg()>Cancel</button><button id=dyes type=button class=del onclick=confirmDel()>Delete</button></div></div></div>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?"":s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -989,9 +1064,26 @@ async function load(){
     const list=await(await fetch("/api/storage/items")).json();
     const tot=list.reduce((a,x)=>a+x.bytes,0);
     $("sum").textContent=list.length?`${list.length} downloaded video${list.length==1?"":"s"} \u2022 ${gb(tot)}`:"";
-    $("items").innerHTML=list.length?list.map(x=>`<div class=it><b>${esc((x.name||"").replace(/_/g," "))}</b><div class=meta><span>${x.height?x.height+"p":"quality n/a"}</span><span>${gb(x.bytes)}</span><span>${when(x.t)}</span></div></div>`).join(""):'<div class=none>No downloaded videos yet.</div>';
+    ITEMS={};list.forEach(x=>ITEMS[x.id]=x);
+    $("items").innerHTML=list.length?list.map(x=>`<div class=it><div class=tx><b>${esc(nice(x))}</b><div class=meta><span>${x.height?x.height+"p":"quality n/a"}</span><span>${gb(x.bytes)}</span><span>${when(x.t)}</span></div></div><button type=button class=tr aria-label="Delete video" onclick="ask('${esc(x.id)}')"><svg width=20 height=20 viewBox="0 0 24 24" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 11v6M14 11v6"/></svg></button></div>`).join(""):'<div class=none>No downloaded videos yet.</div>';
   }catch(e){}
 }
+let ITEMS={},target=null;
+const nice=x=>(x.name||"").replace(/_/g," ");
+function ask(id){const x=ITEMS[id];if(!x)return;target=id;$("dname").textContent=`${nice(x)} \u2022 ${x.height?x.height+"p":"quality n/a"} \u2022 ${gb(x.bytes)}`;$("derr").textContent="";$("dlg").classList.add("on")}
+function closeDlg(){target=null;$("dlg").classList.remove("on")}
+async function confirmDel(){
+  if(!target)return;
+  const b=$("dyes");b.disabled=true;b.textContent="Deleting...";
+  try{
+    const r=await fetch("/api/storage/"+encodeURIComponent(target)+"/delete",{method:"POST"});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error(d.detail||"Could not delete");
+    closeDlg();load();
+  }catch(e){$("derr").textContent=e.message}
+  b.disabled=false;b.textContent="Delete";
+}
+$("dlg").addEventListener("click",e=>{if(e.target===$("dlg"))closeDlg()});
 load();setInterval(load,10000);
 </script>"""
 
